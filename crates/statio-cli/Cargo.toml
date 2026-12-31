@@ -1,0 +1,13 @@
+[package]
+name = "statio-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+statio-core = { path = "../statio-core" }
+anyhow = "1"
+
+[[bin]]
+name = "statio"
+path = "src/main.rs"

@@ -1,0 +1,8 @@
+[workspace]
+members = ["crates/statio-core", "crates/statio-cli"]
+resolver = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
