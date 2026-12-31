@@ -1,7 +1,16 @@
 use anyhow::Result;
 use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use std::path::Path;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SasCompression {
+    #[default]
+    None,
+    Rle,
+    Rdc,
+}
+
 pub struct Options {
+    pub sas_compression: SasCompression,
     pub columns: Vec<String>,
     pub batch_size: usize,
     pub version: u8,
@@ -38,15 +47,19 @@ use std::{
 };
 use tempfile::Builder;
 
+pub mod ols;
 mod sas;
 mod sas_write;
 mod spss;
 mod stata;
+pub use stata::dense_doubles;
+mod text;
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             columns: vec![],
+            sas_compression: SasCompression::None,
             batch_size: 65536,
             version: 118,
             catalog: None,
@@ -219,7 +232,22 @@ pub struct Input {
 impl Input {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_owned();
-        let ext = extension(&path)?;
+        let mut ext = extension(&path)?;
+        if ext == "gz" {
+            ext = extension(Path::new(path.file_stem().context("missing file stem")?))?;
+            ensure!(
+                matches!(ext.as_str(), "csv" | "json" | "jsonl" | "ndjson"),
+                "gzip is supported for text inputs"
+            );
+            let mut decoded = tempfile::tempfile()?;
+            std::io::copy(
+                &mut flate2::read::MultiGzDecoder::new(File::open(&path)?),
+                &mut decoded,
+            )?;
+            // A private unlinked file keeps decompression off the heap and supports repeat scans.
+            let data = Bytes::from_owner(unsafe { Mmap::map(&decoded)? });
+            return Ok(Self { path, ext, data });
+        }
         let data = if ext == "sas7bdat" {
             Bytes::new()
         } else {
@@ -232,6 +260,7 @@ impl Input {
         ensure!(opt.batch_size > 0, "batch size must be positive");
         let data = &self.data;
         match self.ext.as_str() {
+            "csv" | "json" | "jsonl" | "ndjson" => text::read(data.clone(), self.ext == "csv", opt),
             "sas7bdat" => sas::read(&self.path, opt),
             "dta" => stata::read(data, opt),
             "sav" | "zsav" => spss::read(data, opt),
@@ -327,6 +356,10 @@ pub fn convert(input: impl AsRef<Path>, output: impl AsRef<Path>, opt: &Options)
     let (input, output) = (input.as_ref(), output.as_ref());
     ensure!(opt.batch_size > 0, "batch size must be positive");
     let (from, to) = (extension(input)?, extension(output)?);
+    ensure!(
+        opt.sas_compression == SasCompression::None || to == "sas7bdat",
+        "--sas-compression requires SAS output"
+    );
     ensure!(!output.exists(), "output already exists");
     let dir = output.parent().unwrap_or(Path::new("."));
     let tmp = Builder::new().suffix(&format!(".{to}")).tempfile_in(dir)?;
@@ -358,6 +391,9 @@ pub fn convert(input: impl AsRef<Path>, output: impl AsRef<Path>, opt: &Options)
             let mut rows = src.rows.unwrap_or_default();
             if src.rows.is_none()
                 || matches!(from.as_str(), "ipc" | "arrow" | "feather" | "parquet")
+                // Decoding a legacy encoding can increase byte widths.
+                || (matches!(from.as_str(),"dta"|"sav"|"zsav"|"sas7bdat") &&
+                    src.schema.fields().iter().any(|f| f.data_type()==&DataType::Utf8))
             {
                 rows = 0;
                 for b in src.batches {
@@ -394,7 +430,12 @@ pub fn convert(input: impl AsRef<Path>, output: impl AsRef<Path>, opt: &Options)
                         ensure!(!dest.exists(), "catalog already exists");
                         companion = Some((Builder::new().tempfile_in(dir)?, dest));
                     }
-                    sas_write::write(tmp.path(), src, companion.as_ref().map(|(f, _)| f.path()))?;
+                    sas_write::write(
+                        tmp.path(),
+                        src,
+                        opt.sas_compression,
+                        companion.as_ref().map(|(f, _)| f.path()),
+                    )?;
                 }
                 _ => spss::write(tmp.path(), src, opt)?,
             }

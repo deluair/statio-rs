@@ -118,14 +118,14 @@ fn numeric(raw: &[u8], k: Kind, le: bool) -> Result<Option<f64>> {
         }
         Kind::Float => {
             let x = f32::from_bits(bits as u32);
-            if x < f32::from_bits(0x7f00_0000) {
+            if x.abs() < f32::from_bits(0x7f00_0000) {
                 return Ok(Some(x.into()));
             }
             MissingValue::try_from(x)?
         }
         Kind::Double => {
             let x = f64::from_bits(bits);
-            if x < f64::from_bits(0x7fe0_0000_0000_0000) {
+            if x.abs() < f64::from_bits(0x7fe0_0000_0000_0000) {
                 return Ok(Some(x));
             }
             MissingValue::try_from(x)?
@@ -133,6 +133,80 @@ fn numeric(raw: &[u8], k: Kind, le: bool) -> Result<Option<f64>> {
         _ => unreachable!(),
     };
     Ok((code != MissingValue::System).then(|| tagged(b'a' - 1 + code.code())))
+}
+
+/// Transpose a little-endian, all-double DTA body into preallocated columns.
+/// Returns false for a shape mismatch or any exceptional value. In that case
+/// callers must discard the output and use the missing-aware decoder.
+pub fn dense_doubles<const N: usize>(body: &[u8], out: [&mut [f64]; N]) -> bool {
+    if N == 0 {
+        return false;
+    }
+    let (cells, tail) = body.as_chunks::<8>();
+    let (rows, extra) = cells.as_chunks::<N>();
+    if !tail.is_empty() || !extra.is_empty() || out.iter().any(|c| c.len() != rows.len()) {
+        return false;
+    }
+    let mut bad = 0u64;
+    // Keep the destination lengths visible to LLVM so it can vectorize
+    // deinterleaving loads even when the mapped body is unaligned.
+    for (i, row) in rows.iter().enumerate() {
+        for j in 0..N {
+            let x = u64::from_le_bytes(row[j]);
+            bad |= u64::from((x & i64::MAX as u64) >= 0x7fe0_0000_0000_0000);
+            out[j][i] = f64::from_bits(x);
+        }
+    }
+    bad == 0
+}
+
+fn dense_arrays<const N: usize>(body: &[u8]) -> Option<Vec<ArrayRef>> {
+    let rows = body.len() / (8 * N);
+    let mut columns: [Vec<f64>; N] = std::array::from_fn(|_| vec![0.; rows]);
+    dense_doubles(body, columns.each_mut().map(Vec::as_mut_slice)).then(|| {
+        columns
+            .into_iter()
+            .map(|v| Arc::new(Float64Array::from(v)) as ArrayRef)
+            .collect()
+    })
+}
+
+// Scan wider dense projections in short row tiles, so adjacent columns
+// reuse hot cache lines without requiring an intermediate matrix.
+fn tiled_doubles(
+    body: &[u8],
+    stride: usize,
+    columns: &[(usize, Kind, &str)],
+) -> Option<Vec<ArrayRef>> {
+    let rows = body.len() / stride;
+    let mut out: Vec<Vec<f64>> = (0..columns.len())
+        .map(|_| Vec::with_capacity(rows))
+        .collect();
+    let tile_rows = ((32 * 1024) / stride).clamp(1, 256);
+    for tile in body.chunks(stride * tile_rows) {
+        for (dst, &(offset, _, _)) in out.iter_mut().zip(columns) {
+            for row in tile.chunks_exact(stride) {
+                let x = f64::from_le_bytes(row[offset..offset + 8].try_into().unwrap());
+                if x.to_bits() & i64::MAX as u64 >= 0x7fe0_0000_0000_0000 {
+                    return None;
+                }
+                dst.push(x);
+            }
+        }
+    }
+    Some(
+        out.into_iter()
+            .map(|v| Arc::new(Float64Array::from(v)) as ArrayRef)
+            .collect(),
+    )
+}
+
+fn label_key(value: i32) -> String {
+    match value {
+        2147483621 => ".".into(),
+        2147483622..=i32::MAX => format!(".{}", char::from(b'a' + (value - 2147483622) as u8)),
+        _ => value.to_string(),
+    }
 }
 
 struct Layout<'a> {
@@ -218,7 +292,11 @@ pub fn read<'a>(data: &'a [u8], opt: &Options) -> Result<Source<'a>> {
     let mut labels = ch.into_record_reader()?.seek_value_labels()?;
     let mut sets = HashMap::new();
     while let Some(s) = labels.read_value_label_set()? {
-        let entries: BTreeMap<_, _> = s.entries().iter().map(|e| (e.value(), e.label())).collect();
+        let entries: BTreeMap<_, _> = s
+            .entries()
+            .iter()
+            .map(|e| (label_key(e.value()), e.label()))
+            .collect();
         ensure!(
             entries.len() == s.entries().len(),
             "duplicate Stata value label"
@@ -373,9 +451,22 @@ pub fn read<'a>(data: &'a [u8], opt: &Options) -> Result<Source<'a>> {
         .min((64 * 1024 * 1024 / row_bytes.max(1)).max(1));
     let group = size.checked_mul(stride).context("batch size overflow")?;
     let window = group.saturating_mul(rayon::current_num_threads().min(4));
+    let doubles = le && columns.iter().all(|c| c.1 == Kind::Double);
+    let dense = doubles && stride == columns.len() * 8;
     let batches = records.chunks(window).flat_map(move |part| {
         part.par_chunks(group)
             .map(|slice| -> Result<RecordBatch> {
+                if doubles
+                    && let Some(arrays) = match (dense, columns.len()) {
+                        (true, 1) => dense_arrays::<1>(slice),
+                        (true, 2) => dense_arrays::<2>(slice),
+                        (true, 3) => dense_arrays::<3>(slice),
+                        (true, 4) => dense_arrays::<4>(slice),
+                        _ => tiled_doubles(slice, stride, &columns),
+                    }
+                {
+                    return Ok(RecordBatch::try_new(batch_schema.clone(), arrays)?);
+                }
                 let arrays = columns
                     .iter()
                     .map(|&(offset, k, mode)| layout.column(slice, offset, k, mode))
@@ -499,7 +590,13 @@ fn definition(
         let entries = serde_json::from_str::<BTreeMap<String, String>>(json)?;
         let mut map = BTreeMap::new();
         for (key, value) in entries {
-            let num = key.parse::<f64>()?;
+            let num = match key.as_bytes() {
+                b"." => 2147483621.,
+                [b'.', c] if c.is_ascii_alphabetic() => {
+                    2147483622. + f64::from(c.to_ascii_lowercase() - b'a')
+                }
+                _ => key.parse::<f64>()?,
+            };
             ensure!(
                 num == num as i32 as f64 && map.insert(num as i32, value).is_none(),
                 "invalid Stata value label key {key}"
@@ -638,6 +735,7 @@ pub fn write(path: &Path, source: Source<'_>, opt: &Options) -> Result<()> {
     } else {
         None
     };
+    ensure!(stride > 0, "empty DTA schema");
     let mut row = vec![0; stride];
     let mut count = 0u64;
     for batch in source.batches {
@@ -765,4 +863,54 @@ pub fn write(path: &Path, source: Source<'_>, opt: &Options) -> Result<()> {
     }
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_shapes_and_exceptions() {
+        let mut first = [0.; 2];
+        let mut second = [0.; 2];
+        let mut data = vec![0xff];
+        for x in [1.5f64, -0., 0., -2.] {
+            data.extend(x.to_le_bytes());
+        }
+        assert!(dense_doubles(&data[1..], [&mut first, &mut second]));
+        assert_eq!(first, [1.5, 0.]);
+        assert_eq!(second[0].to_bits(), (-0f64).to_bits());
+        assert!(!dense_doubles(&data, [&mut first, &mut second]));
+        assert!(!dense_doubles(&data[1..], [&mut first]));
+        for bits in [
+            0x7fe0_0000_0000_0000,
+            0x7fe0_0100_0000_0000,
+            f64::NAN.to_bits(),
+            f64::NEG_INFINITY.to_bits(),
+        ] {
+            data[25..].copy_from_slice(&bits.to_le_bytes());
+            assert!(!dense_doubles(&data[1..], [&mut first, &mut second]));
+        }
+    }
+    #[test]
+    fn gso_integrity() -> Result<()> {
+        let mut section = Vec::new();
+        let mut raw = [0; 8];
+        spool(&mut section, 119, 65537, 1 << 33, 0x81, b"abc", &mut raw)?;
+        let start = section.clone();
+        assert!(index_gso(&section[..section.len() - 1], 119, true).is_err());
+        section.extend(b"</strls>");
+        let layout = Layout {
+            index: index_gso(&section, 119, true)?,
+            encoding: encoding_rs::UTF_8,
+            le: true,
+            variable_bytes: 3,
+            stride: 8,
+        };
+        assert_eq!(layout.gso(&raw)?.1, b"abc");
+        raw[0] = 2;
+        assert!(layout.gso(&raw).is_err());
+        assert!(index_gso(&[start, section].concat(), 119, true).is_err());
+        Ok(())
+    }
 }

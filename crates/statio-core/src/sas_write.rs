@@ -8,6 +8,7 @@ use std::{
 type Handle = *mut c_void;
 type Text = *const c_char;
 unsafe extern "C" {
+    fn readstat_writer_set_compression(w: Handle, compression: i32) -> i32;
     fn readstat_writer_init() -> Handle;
     fn readstat_writer_free(w: Handle);
     fn readstat_error_message(code: i32) -> Text;
@@ -81,7 +82,12 @@ fn catalog_key(key: &str) -> Result<f64> {
         0xffff_0000_0000_0000 | (u64::from(!ordinal) << 40),
     ))
 }
-pub fn write(path: &Path, source: Source<'_>, catalog: Option<&Path>) -> Result<()> {
+pub fn write(
+    path: &Path,
+    source: Source<'_>,
+    compression: SasCompression,
+    catalog: Option<&Path>,
+) -> Result<()> {
     let mut out = BufWriter::new(File::create(path)?);
     let mut vars = Vec::new();
     // All input strings are copied by the ABI. Row buffers live through end_row.
@@ -91,6 +97,14 @@ pub fn write(path: &Path, source: Source<'_>, catalog: Option<&Path>) -> Result<
         let w = data.0;
         ensure!(!w.is_null() && !cat.0.is_null(), "cannot allocate writer");
         check(readstat_set_data_writer(w, emit))?;
+        check(readstat_writer_set_compression(
+            w,
+            match compression {
+                SasCompression::None => 0,
+                SasCompression::Rle => 1,
+                SasCompression::Rdc => 2,
+            },
+        ))?;
         for (i, f) in source.schema.fields().iter().enumerate() {
             let string = f.data_type() == &DataType::Utf8;
             ensure!(
@@ -165,6 +179,7 @@ pub fn write(path: &Path, source: Source<'_>, catalog: Option<&Path>) -> Result<
         ))?;
         check(readstat_validate_metadata(w))?;
         let mut buf = Vec::new();
+        let mut emitted = 0usize;
         for batch in source.batches {
             let batch = batch?;
             let cols: Vec<_> = batch
@@ -209,8 +224,10 @@ pub fn write(path: &Path, source: Source<'_>, catalog: Option<&Path>) -> Result<
                     })?;
                 }
                 check(readstat_end_row(w))?;
+                emitted += 1;
             }
         }
+        ensure!(emitted == rows, "SAS output row count mismatch");
         check(readstat_end_writing(w))?;
     }
     out.flush()?;
